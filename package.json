@@ -1,0 +1,34 @@
+{
+  "name": "@seruken/netseam",
+  "version": "0.1.0",
+  "description": "Zero-dependency browser-local IPv4/IPv6 CIDR & VLSM overlap planner and Kubernetes NetworkPolicy / IMDS reachability analyzer.",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "bin": {
+    "netseam": "./bin/netseam.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": [
+    "cidr",
+    "ipam",
+    "kubernetes",
+    "networkpolicy",
+    "cloud-networking",
+    "sarif"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/seruken2/netseam.git"
+  },
+  "homepage": "https://seruken.io/tools/netseam",
+  "author": "Kenneth Serugo <https://seruken.io>",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
