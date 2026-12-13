@@ -400,3 +400,141 @@ export function toMarkdown(result) {
     ...(result.findings || []).map((f) => `- **[${f.severity.toUpperCase()}] ${f.id}:** ${f.title}`),
   ].join("\n");
 }
+
+export const DLP_CLASSIFICATION_LEVELS = ["Public", "Internal", "Confidential", "Restricted"];
+
+const PRIVATE_NET_BLOCKS = [
+  parseIpv4Cidr("127.0.0.0/8"),
+  parseIpv4Cidr("10.0.0.0/8"),
+  parseIpv4Cidr("172.16.0.0/12"),
+  parseIpv4Cidr("192.168.0.0/16"),
+  parseIpv4Cidr("169.254.0.0/16"),
+  parseIpv4Cidr("100.64.0.0/10"),
+  parseIpv4Cidr("0.0.0.0/8"),
+];
+
+function classificationRank(level) {
+  const idx = DLP_CLASSIFICATION_LEVELS.indexOf(level);
+  return idx === -1 ? 1 : idx;
+}
+
+function hostAllowed(hostname, allowlist) {
+  const lower = String(hostname || "").toLowerCase();
+  for (const rawRule of allowlist || []) {
+    const rule = String(rawRule || "").trim().toLowerCase();
+    if (!rule || rule === "*") continue;
+    if (rule.startsWith("*.")) {
+      const suffix = rule.slice(1);
+      if (lower.endsWith(suffix) && lower.length > suffix.length) return true;
+    } else if (lower === rule) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function evaluateDestinationPolicy({
+  url,
+  classification = "Internal",
+  allowedDestinations = [],
+  maxClassificationByDestination = {},
+  cidrBundle = null,
+} = {}) {
+  const findings = [];
+  let parsed = null;
+  try {
+    parsed = new URL(String(url || "").trim());
+  } catch {
+    return {
+      decision: "BLOCK",
+      reasonCode: "NET-DEST-INVALID-URL",
+      origin: null,
+      hostname: null,
+      classification,
+      checks: { protocolSafe: false, publicIpSafe: false, allowlistMatch: false, classificationPermitted: false },
+      findings: [{ id: "NET-DLP-001", severity: "critical", title: "Malformed destination URL" }],
+    };
+  }
+
+  const protocolSafe = parsed.protocol === "https:" || parsed.protocol === "http:";
+  const hasUserinfo = Boolean(parsed.username || parsed.password);
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const hasMixedScriptOrPunycode = hostname.includes("xn--") || /[^\x20-\x7e]/.test(hostname);
+
+  const ipParsed = parseIpv4Cidr(`${hostname}/32`);
+  const isPrivateOrMetadataIp = ipParsed ? PRIVATE_NET_BLOCKS.some((blk) => cidrsOverlap(ipParsed, blk)) : false;
+  const isLoopbackName = hostname === "localhost" || hostname.endsWith(".localhost");
+
+  if (!protocolSafe || hasUserinfo) {
+    findings.push({
+      id: "NET-DLP-002",
+      severity: "critical",
+      title: "Unsafe protocol or embedded URL credentials",
+    });
+  }
+  if (hasMixedScriptOrPunycode) {
+    findings.push({
+      id: "NET-DLP-003",
+      severity: "critical",
+      title: "IDNA punycode or non-ASCII homograph destination rejected",
+    });
+  }
+  if (isPrivateOrMetadataIp || isLoopbackName) {
+    findings.push({
+      id: "NET-DLP-004",
+      severity: "critical",
+      title: `SSRF / IMDS / RFC-1918 destination '${hostname}' blocked`,
+    });
+  }
+
+  const allowlistMatch = Array.isArray(allowedDestinations) && allowedDestinations.length > 0
+    ? hostAllowed(hostname, allowedDestinations)
+    : false;
+  if (!allowlistMatch) {
+    findings.push({
+      id: "NET-DLP-005",
+      severity: "high",
+      title: `Destination '${hostname}' is not on the explicit allowlist`,
+    });
+  }
+
+  const explicitCeiling =
+    maxClassificationByDestination[hostname] ??
+    maxClassificationByDestination[parsed.origin] ??
+    (allowlistMatch ? "Confidential" : "Public");
+  const classificationPermitted = classificationRank(classification) <= classificationRank(explicitCeiling);
+  if (!classificationPermitted) {
+    findings.push({
+      id: "NET-DLP-006",
+      severity: "critical",
+      title: `Data classification '${classification}' exceeds destination ceiling '${explicitCeiling}'`,
+    });
+  }
+
+  if (cidrBundle) {
+    const bundleAudit = analyzeNetwork(typeof cidrBundle === "string" ? cidrBundle : JSON.stringify(cidrBundle));
+    if (bundleAudit.summary.critical > 0) {
+      findings.push({
+        id: "NET-DLP-007",
+        severity: "critical",
+        title: "Associated Kubernetes/VPC network bundle has critical IMDS/CIDR exposure",
+      });
+    }
+  }
+
+  const blocked = findings.length > 0;
+  return {
+    decision: blocked ? "BLOCK" : "ALLOW",
+    reasonCode: blocked ? findings[0].id : "NET-DEST-ALLOWED",
+    origin: parsed.origin,
+    hostname,
+    classification,
+    checks: {
+      protocolSafe: protocolSafe && !hasUserinfo && !hasMixedScriptOrPunycode,
+      publicIpSafe: !isPrivateOrMetadataIp && !isLoopbackName,
+      allowlistMatch,
+      classificationPermitted,
+    },
+    findings,
+  };
+}
